@@ -1,0 +1,90 @@
+---
+name: Repository Security Scan
+
+on:
+  schedule:
+    - cron: "0 10 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  TRIVY_SEVERITY: "UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL"
+  TRIVY_SCANNERS: "vuln,misconfig,secret"
+
+concurrency:
+  group: repository-security-scan-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  trivy-scan:
+    name: Trivy Repository Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Setup Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+
+      - name: Scan Repository
+        run: |
+          set -euo pipefail
+
+          trivy fs \
+            --scanners "$TRIVY_SCANNERS" \
+            --severity "$TRIVY_SEVERITY" \
+            --ignore-unfixed=false \
+            --exit-code 0 \
+            --format sarif \
+            --output trivy-results.sarif \
+            .
+
+      - name: Validate SARIF Report
+        run: |
+          set -euo pipefail
+
+          jq -e '
+            .version == "2.1.0"
+            and (.runs | type == "array")
+            and (.runs | length > 0)
+          ' trivy-results.sarif > /dev/null
+
+          echo "SARIF report passed validation"
+
+      - name: Upload SARIF to GitHub Code Security
+        uses: github/codeql-action/upload-sarif@cdf488f595d80d6e07e03d4674febd5ab45fa938 # v4.37.9
+        with:
+          sarif_file: trivy-results.sarif
+          category: repository-trivy
+
+      - name: Generate Scan Summary
+        run: |
+          set -euo pipefail
+
+          results="$(
+            jq '[.runs[].results[]?] | length' trivy-results.sarif
+          )"
+
+          {
+            echo "## Repository Security Scan"
+            echo ""
+            echo "| Property | Value |"
+            echo "| --- | --- |"
+            echo "| Repository | $GITHUB_REPOSITORY |"
+            echo "| Revision | $GITHUB_SHA |"
+            echo "| Scanner | Trivy |"
+            echo "| Scan type | Filesystem |"
+            echo "| Scanners | $TRIVY_SCANNERS |"
+            echo "| Severity | $TRIVY_SEVERITY |"
+            echo "| Findings | $results |"
+          } >> "$GITHUB_STEP_SUMMARY"
