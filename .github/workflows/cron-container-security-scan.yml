@@ -12,7 +12,7 @@ permissions: {}
 
 env:
   JF_URL: "https://artifacts-artefacts.devops.cloud-nuage.canada.ca"
-  TRIVY_SEVERITY: "HIGH,CRITICAL"
+  TRIVY_SEVERITY: "UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL"
 
 concurrency:
   group: global-container-security-scan-${{ github.ref }}
