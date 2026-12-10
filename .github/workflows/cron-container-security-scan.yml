@@ -1,28 +1,31 @@
 ---
-name: Container Security Scan
+name: Published Container Security Scan
 
 on:
   schedule:
     - cron: "17 10 * * *"
   workflow_dispatch:
+pull_request:
+    branches:
+      - main
 
 permissions: {}
 
 env:
-  JF_URL: "https://artifacts-artefacts.devops.cloud-nuage.canada.ca"
   TRIVY_SEVERITY: "UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL"
 
 concurrency:
-  group: global-container-security-scan-${{ github.ref }}
+  group: published-container-security-scan-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   prepare-matrix:
-    name: Discover Managed Containers
+    name: Discover Published Containers
     runs-on: ubuntu-latest
 
     permissions:
       contents: read
+      packages: read
 
     outputs:
       matrix: ${{ steps.discover.outputs.matrix }}
@@ -34,54 +37,87 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Discover Dockerfiles
+      - name: Discover Published Containers
         id: discover
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
 
+          packages="$(
+            gh api --paginate --slurp \
+              "/orgs/${GITHUB_REPOSITORY_OWNER}/packages?package_type=container&per_page=100"
+          )"
+
           matrix="$(
-            find managed-containers -type f -iname Dockerfile -print0 \
-              | sort -z \
-              | jq -Rs -c '
-                  split("\u0000")
-                  | map(select(length > 0))
-                  | map({
-                      dockerfile: .,
-                      context: (split("/") | .[:-1] | join("/")),
-                      name: (split("/") | .[1:-1] | join("/"))
-                    })
-                  | {include: .}
-                '
+            jq -c --arg repo "$GITHUB_REPOSITORY" '
+              flatten
+              | .[]
+              | select(
+                  .repository.full_name == $repo
+                  or .repository == null
+                )
+            ' <<< "$packages" \
+              | while IFS= read -r package; do
+                  name="$(jq -r '.name' <<< "$package")"
+                  repository="$(jq -r '.repository.full_name // empty' <<< "$package")"
+
+                  context="managed-containers/${name}"
+                  dockerfile="${context}/Dockerfile"
+
+                  if [[ "$repository" == "$GITHUB_REPOSITORY" ]] \
+                    || [[ -f "$dockerfile" ]]; then
+
+                    jq -cn \
+                      --arg name "$name" \
+                      --arg context "$context" \
+                      --arg dockerfile "$dockerfile" \
+                      '{
+                        name: $name,
+                        context: $context,
+                        dockerfile: $dockerfile
+                      }'
+                  fi
+                done \
+              | jq -sc '{include: .}'
           )"
 
           count="$(jq '.include | length' <<< "$matrix")"
 
-          echo "Discovered $count Dockerfiles"
+          if [ "$count" -eq 0 ]; then
+            echo "::error::No published containers discovered"
+            exit 1
+          fi
+
+          echo "Discovered $count published containers"
           jq . <<< "$matrix"
 
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "count=$count" >> "$GITHUB_OUTPUT"
 
-  build-and-scan:
+  scan:
     name: Scan ${{ matrix.name }}
     needs: prepare-matrix
     if: ${{ fromJSON(needs.prepare-matrix.outputs.count) > 0 }}
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
 
     permissions:
       contents: read
+      packages: read
       security-events: write
-      id-token: write
+      actions: read
 
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare-matrix.outputs.matrix) }}
 
     env:
+      PACKAGE_NAME: ${{ matrix.name }}
       DOCKERFILE: ${{ matrix.dockerfile }}
       BUILD_CONTEXT: ${{ matrix.context }}
-      IMAGE_NAME: global-security-scan:local
+      IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}:latest
+      EXPECTED_SOURCE: https://github.com/${{ github.repository }}
 
     steps:
       - name: Checkout
@@ -89,61 +125,78 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check for GC Secure Artifacts usage
-        id: check-jfrog
-        run: |
-          set -euo pipefail
-
-          if grep -Fq \
-            'artifacts-artefacts.devops.cloud-nuage.canada.ca/' \
-            "$DOCKERFILE"; then
-            echo "uses_jfrog=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "uses_jfrog=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Setup JFrog CLI
-        id: setup-jfrog
-        if: steps.check-jfrog.outputs.uses_jfrog == 'true'
-        uses: jfrog/setup-jfrog-cli@1641575d87647fb969c0545f0b6a76873e328b7c # v5.0.0
-        with:
-          oidc-provider-name: github-oidc
-
-      - name: GC Secure Artifacts Docker login
-        if: steps.check-jfrog.outputs.uses_jfrog == 'true'
+      - name: Login to GitHub Container Registry
         uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
         with:
-          registry: artifacts-artefacts.devops.cloud-nuage.canada.ca
-          username: ${{ steps.setup-jfrog.outputs.oidc-user }}
-          password: ${{ steps.setup-jfrog.outputs.oidc-token }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Setup Docker Buildx
-        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
-
-      - name: Build Container Image
+      - name: Pull Published Container
         run: |
           set -euo pipefail
 
-          docker buildx build \
-            --load \
-            --pull \
-            --no-cache \
-            --tag "$IMAGE_NAME" \
-            --file "$DOCKERFILE" \
-            "$BUILD_CONTEXT"
+          docker pull --platform linux/amd64 "$IMAGE_NAME"
+
+      - name: Inspect Published Container Metadata
+        run: |
+          set -euo pipefail
+
+          metadata="$(docker image inspect "$IMAGE_NAME")"
+
+          source="$(jq -r '
+            .[0].Config.Labels["org.opencontainers.image.source"] // empty
+          ' <<< "$metadata")"
+
+          revision="$(jq -r '
+            .[0].Config.Labels["org.opencontainers.image.revision"] // "unknown"
+          ' <<< "$metadata")"
+
+          created="$(jq -r '
+            .[0].Config.Labels["org.opencontainers.image.created"] // "unknown"
+          ' <<< "$metadata")"
+
+          digest="$(jq -er --arg repo "${IMAGE_NAME%:latest}" '
+            .[0].RepoDigests
+            | map(select(startswith($repo + "@sha256:")))
+            | first
+          ' <<< "$metadata")"
+
+          echo "Image:      $IMAGE_NAME"
+          echo "Digest:     $digest"
+          echo "Source:     $source"
+          echo "Revision:   $revision"
+          echo "Created:    $created"
+          echo "Dockerfile: $DOCKERFILE"
+
+          if [ "$source" != "$EXPECTED_SOURCE" ]; then
+            echo "::error::Unexpected or missing container source repository"
+            exit 1
+          fi
+
+          if [ ! -f "$DOCKERFILE" ]; then
+            echo "::error::Associated Dockerfile does not exist"
+            exit 1
+          fi
+
+          {
+            echo "IMAGE_DIGEST=$digest"
+            echo "IMAGE_REVISION=$revision"
+            echo "IMAGE_CREATED=$created"
+          } >> "$GITHUB_ENV"
 
       - name: Setup Trivy
         uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
 
-      - name: Generate Trivy SARIF Report
+      - name: Scan Published Container
         run: |
           set -euo pipefail
 
           trivy_args=(
             image
+            --image-src docker
             --scanners vuln
             --severity "$TRIVY_SEVERITY"
-            --image-src docker
             --exit-code 0
             --format sarif
             --output trivy-original.sarif
@@ -162,105 +215,20 @@ jobs:
         run: |
           set -euo pipefail
 
-          python3 <<'PY'
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
-          from urllib.parse import quote
-
-          dockerfile = os.environ["DOCKERFILE"]
-
-          if not Path(dockerfile).is_file():
-              raise SystemExit(f"Dockerfile not found: {dockerfile}")
-
-          with open("trivy-original.sarif", encoding="utf-8") as f:
-              sarif = json.load(f)
-
-          runs = sarif.get("runs", [])
-
-          if sarif.get("version") != "2.1.0" or not runs:
-              raise SystemExit("Invalid or incomplete SARIF report")
-
-          findings = 0
-
-          for run in runs:
-              results = run.get("results") or []
-              run["results"] = results
-
-              for result in results:
-                  message = result.get("message", {}).get("text", "")
-                  original_locations = result.get("locations") or []
-
-                  original_path = ""
-
-                  if original_locations:
-                      original_path = (
-                          original_locations[0]
-                          .get("physicalLocation", {})
-                          .get("artifactLocation", {})
-                          .get("uri", "")
-                      )
-
-                  package = next(
-                      (
-                          line.strip().removeprefix("Package:").strip()
-                          for line in message.splitlines()
-                          if line.strip().startswith("Package:")
-                      ),
-                      "",
-                  )
-
-                  if not package:
-                      raise SystemExit(
-                          "Unable to identify package in Trivy result"
-                      )
-
-                  # Preserve distinct package findings when multiple
-                  # vulnerabilities reference the same Dockerfile.
-                  identity = json.dumps([
-                      dockerfile,
-                      result["ruleId"],
-                      package,
-                      original_path,
-                  ])
-
-                  fingerprint = hashlib.sha256(
-                      identity.encode("utf-8")
-                  ).hexdigest()
-
-                  result.setdefault("partialFingerprints", {})[
-                      "primaryLocationLineHash"
-                  ] = fingerprint + ":1"
-
-                  # Preserve the vulnerability metadata and replace
-                  # only its source-code association.
-                  result["locations"] = [
-                      {
-                          "physicalLocation": {
-                              "artifactLocation": {
-                                  "uri": quote(dockerfile, safe="/"),
-                              },
-                              "region": {
-                                  "startLine": 1
-                              },
-                          },
-                          "message": {
-                              "text": f"Vulnerable package: {package}"
-                          },
-                      }
-                  ]
-
-                  findings += 1
-
-          with open(
-              "trivy-results.sarif", "w", encoding="utf-8"
-          ) as f:
-              json.dump(sarif, f, indent=2)
-
-          print(f"Dockerfile: {dockerfile}")
-          print(f"Remapped vulnerabilities: {findings}")
-          PY
+          jq --arg dockerfile "$DOCKERFILE" '
+            .runs[].results[]?.locations = [
+              {
+                physicalLocation: {
+                  artifactLocation: {
+                    uri: $dockerfile
+                  },
+                  region: {
+                    startLine: 1
+                  }
+                }
+              }
+            ]
+          ' trivy-original.sarif > trivy-results.sarif
 
       - name: Validate SARIF Report
         run: |
@@ -268,29 +236,38 @@ jobs:
 
           jq -e '
             .version == "2.1.0"
+            and (.runs | type == "array")
             and (.runs | length > 0)
-            and all(.runs[]; (.results | type) == "array")
           ' trivy-results.sarif > /dev/null
 
-          results="$(
-            jq '[.runs[].results[]] | length' trivy-results.sarif
-          )"
-
-          echo "Total vulnerabilities: $results"
-
-          {
-            echo "## Container Security Scan"
-            echo ""
-            echo "| Property | Value |"
-            echo "| --- | --- |"
-            echo "| Dockerfile | $DOCKERFILE |"
-            echo "| Scanner | Trivy |"
-            echo "| Severity | $TRIVY_SEVERITY |"
-            echo "| Vulnerabilities | $results |"
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "SARIF report is valid"
 
       - name: Upload SARIF to GitHub Code Security
         uses: github/codeql-action/upload-sarif@cdf488f595d80d6e07e03d4674febd5ab45fa938 # v4.37.9
         with:
           sarif_file: trivy-results.sarif
-          category: global-trivy-${{ matrix.dockerfile }}
+          category: published-trivy-${{ matrix.name }}
+
+      - name: Generate Scan Summary
+        run: |
+          set -euo pipefail
+
+          results="$(
+            jq '[.runs[].results[]?] | length' trivy-results.sarif
+          )"
+
+          {
+            echo "## Published Container Security Scan"
+            echo ""
+            echo "| Property | Value |"
+            echo "| --- | --- |"
+            echo "| Container | $PACKAGE_NAME |"
+            echo "| Image | $IMAGE_NAME |"
+            echo "| Digest | $IMAGE_DIGEST |"
+            echo "| Published | $IMAGE_CREATED |"
+            echo "| Source Revision | $IMAGE_REVISION |"
+            echo "| Dockerfile | $DOCKERFILE |"
+            echo "| Scanner | Trivy |"
+            echo "| Severity | $TRIVY_SEVERITY |"
+            echo "| Vulnerabilities | $results |"
+          } >> "$GITHUB_STEP_SUMMARY"
