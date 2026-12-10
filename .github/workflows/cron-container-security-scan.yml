@@ -5,9 +5,6 @@ on:
   schedule:
     - cron: "17 10 * * *"
   workflow_dispatch:
-  pull_request:
-      branches:
-        - main
 
 permissions: {}
 
@@ -20,12 +17,11 @@ concurrency:
 
 jobs:
   prepare-matrix:
-    name: Discover Published Containers
+    name: Discover Managed Containers
     runs-on: ubuntu-latest
 
     permissions:
       contents: read
-      packages: read
 
     outputs:
       matrix: ${{ steps.discover.outputs.matrix }}
@@ -37,59 +33,38 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Discover Published Containers
+      - name: Discover Managed Containers
         id: discover
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
 
-          packages="$(
-            gh api --paginate --slurp \
-              "/orgs/${GITHUB_REPOSITORY_OWNER}/packages?package_type=container&per_page=100"
-          )"
-
           matrix="$(
-            jq -c --arg repo "$GITHUB_REPOSITORY" '
-              flatten
-              | .[]
-              | select(
-                  .repository.full_name == $repo
-                  or .repository == null
-                )
-            ' <<< "$packages" \
-              | while IFS= read -r package; do
-                  name="$(jq -r '.name' <<< "$package")"
-                  repository="$(jq -r '.repository.full_name // empty' <<< "$package")"
-
-                  context="managed-containers/${name}"
-                  dockerfile="${context}/Dockerfile"
-
-                  if [[ "$repository" == "$GITHUB_REPOSITORY" ]] \
-                    || [[ -f "$dockerfile" ]]; then
-
-                    jq -cn \
-                      --arg name "$name" \
-                      --arg context "$context" \
-                      --arg dockerfile "$dockerfile" \
-                      '{
-                        name: $name,
-                        context: $context,
-                        dockerfile: $dockerfile
-                      }'
-                  fi
-                done \
-              | jq -sc '{include: .}'
+            git ls-files ':(glob)managed-containers/*/Dockerfile' |
+              jq -Rsc --arg owner "$GITHUB_REPOSITORY_OWNER" '
+                split("\n")
+                | map(select(length > 0))
+                | map({
+                    name: (split("/") | .[1] | ascii_downcase),
+                    dockerfile: .,
+                    context: (split("/") | .[:-1] | join("/")),
+                    image: (
+                      "ghcr.io/" + ($owner | ascii_downcase) + "/" +
+                      (split("/") | .[1] | ascii_downcase) +
+                      ":latest"
+                    )
+                  })
+                | {include: .}
+              '
           )"
 
           count="$(jq '.include | length' <<< "$matrix")"
 
           if [ "$count" -eq 0 ]; then
-            echo "::error::No published containers discovered"
+            echo "::error::No managed containers discovered"
             exit 1
           fi
 
-          echo "Discovered $count published containers"
+          echo "Discovered $count managed containers"
           jq . <<< "$matrix"
 
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
@@ -116,7 +91,7 @@ jobs:
       PACKAGE_NAME: ${{ matrix.name }}
       DOCKERFILE: ${{ matrix.dockerfile }}
       BUILD_CONTEXT: ${{ matrix.context }}
-      IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}:latest
+      IMAGE_NAME: ${{ matrix.image }}
       EXPECTED_SOURCE: https://github.com/${{ github.repository }}
 
     steps:
@@ -132,45 +107,59 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Pull Published Container
+      - name: Inspect Published Image
         run: |
           set -euo pipefail
 
-          docker pull --platform linux/amd64 "$IMAGE_NAME"
+          echo "Inspecting $IMAGE_NAME"
 
-      - name: Inspect Published Container Metadata
-        run: |
-          set -euo pipefail
+          manifest="$(
+            docker buildx imagetools inspect "$IMAGE_NAME" \
+              --format '{{json .Manifest}}'
+          )"
 
-          metadata="$(docker image inspect "$IMAGE_NAME")"
+          # Resolve the linux/amd64 image digest.
+          digest="$(
+            jq -er '
+              if (.manifests | type) == "array" then
+                [
+                  .manifests[]
+                  | select(
+                      .platform.os == "linux"
+                      and .platform.architecture == "amd64"
+                    )
+                  | .digest
+                ]
+                | first
+              else
+                .digest
+              end
+              | select(test("^sha256:[a-f0-9]{64}$"))
+            ' <<< "$manifest"
+          )"
+
+          image_ref="${IMAGE_NAME%:latest}@${digest}"
+
+          # Read metadata from the immutable image reference.
+          metadata="$(
+            docker buildx imagetools inspect "$image_ref" \
+              --format '{{json .Image}}'
+          )"
 
           source="$(jq -r '
-            .[0].Config.Labels["org.opencontainers.image.source"] // empty
+            .config.Labels["org.opencontainers.image.source"] // empty
           ' <<< "$metadata")"
 
           revision="$(jq -r '
-            .[0].Config.Labels["org.opencontainers.image.revision"] // "unknown"
+            .config.Labels["org.opencontainers.image.revision"] // "unknown"
           ' <<< "$metadata")"
 
           created="$(jq -r '
-            .[0].Config.Labels["org.opencontainers.image.created"] // "unknown"
+            .config.Labels["org.opencontainers.image.created"] // "unknown"
           ' <<< "$metadata")"
-
-          digest="$(jq -er --arg repo "${IMAGE_NAME%:latest}" '
-            .[0].RepoDigests
-            | map(select(startswith($repo + "@sha256:")))
-            | first
-          ' <<< "$metadata")"
-
-          echo "Image:      $IMAGE_NAME"
-          echo "Digest:     $digest"
-          echo "Source:     $source"
-          echo "Revision:   $revision"
-          echo "Created:    $created"
-          echo "Dockerfile: $DOCKERFILE"
 
           if [ "$source" != "$EXPECTED_SOURCE" ]; then
-            echo "::error::Unexpected or missing container source repository"
+            echo "::error::Unexpected or missing image source repository"
             exit 1
           fi
 
@@ -179,8 +168,17 @@ jobs:
             exit 1
           fi
 
+          echo "Image:      $IMAGE_NAME"
+          echo "Digest:     $digest"
+          echo "Reference:  $image_ref"
+          echo "Source:     $source"
+          echo "Revision:   $revision"
+          echo "Created:    $created"
+          echo "Dockerfile: $DOCKERFILE"
+
           {
             echo "IMAGE_DIGEST=$digest"
+            echo "IMAGE_REF=$image_ref"
             echo "IMAGE_REVISION=$revision"
             echo "IMAGE_CREATED=$created"
           } >> "$GITHUB_ENV"
@@ -194,7 +192,8 @@ jobs:
 
           trivy_args=(
             image
-            --image-src docker
+            --image-src remote
+            --platform linux/amd64
             --scanners vuln
             --severity "$TRIVY_SEVERITY"
             --exit-code 0
@@ -209,7 +208,7 @@ jobs:
             trivy_args+=(--ignorefile "$ignore_file")
           fi
 
-          trivy "${trivy_args[@]}" "$IMAGE_NAME"
+          trivy "${trivy_args[@]}" "$IMAGE_REF"
 
       - name: Associate SARIF Findings with Dockerfile
         run: |
@@ -238,9 +237,10 @@ jobs:
             .version == "2.1.0"
             and (.runs | type == "array")
             and (.runs | length > 0)
+            and all(.runs[]; (.results | type) == "array")
           ' trivy-results.sarif > /dev/null
 
-          echo "SARIF report is valid"
+          echo "SARIF report passed validation"
 
       - name: Upload SARIF to GitHub Code Security
         uses: github/codeql-action/upload-sarif@cdf488f595d80d6e07e03d4674febd5ab45fa938 # v4.37.9

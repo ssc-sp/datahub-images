@@ -1,273 +1,181 @@
 ---
-name: Published Container Security Scan
+name: Publish Containers
 
 on:
-  schedule:
-    - cron: "17 10 * * *"
-  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "managed-containers/**"
 
-permissions: {}
-
-env:
-  TRIVY_SEVERITY: "UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL"
-
-concurrency:
-  group: published-container-security-scan-${{ github.ref }}
-  cancel-in-progress: false
+permissions: read-all
 
 jobs:
-  prepare-matrix:
-    name: Discover Managed Containers
+  build-publish:
     runs-on: ubuntu-latest
-
     permissions:
-      contents: read
-
-    outputs:
-      matrix: ${{ steps.discover.outputs.matrix }}
-      count: ${{ steps.discover.outputs.count }}
-
+      contents: write
+      packages: write
+      security-events: write
+      id-token: write
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
-          persist-credentials: false
+          fetch-depth: 0
+          persist-credentials: true
 
-      - name: Discover Managed Containers
-        id: discover
+      - name: Get list of changed files
+        id: get_changed_files
         run: |
-          set -euo pipefail
+          # Get the list of changed files between the base and head of the pull request
+          changed_files=$(git diff --name-only "${{ github.event.before }}" "${{ github.sha }}")
+          # Convert the list of changed files to a JSON array
+          changed_files_json=$(echo "$changed_files" | jq -R -s -c 'split("\n")[:-1] | map(select(length > 0))')
 
-          matrix="$(
-            git ls-files ':(glob)managed-containers/*/Dockerfile' |
-              jq -Rsc --arg owner "$GITHUB_REPOSITORY_OWNER" '
-                split("\n")
-                | map(select(length > 0))
-                | map({
-                    name: (split("/") | .[1] | ascii_downcase),
-                    dockerfile: .,
-                    context: (split("/") | .[:-1] | join("/")),
-                    image: (
-                      "ghcr.io/" + ($owner | ascii_downcase) + "/" +
-                      (split("/") | .[1] | ascii_downcase) +
-                      ":latest"
-                    )
-                  })
-                | {include: .}
-              '
-          )"
+          echo "Changed files: $changed_files"
 
-          count="$(jq '.include | length' <<< "$matrix")"
+          # Set the JSON string as an output for use in later steps
+          echo "changed_files=$changed_files_json" >> "$GITHUB_OUTPUT"
 
-          if [ "$count" -eq 0 ]; then
-            echo "::error::No managed containers discovered"
-            exit 1
+      - name: Generate list of Dockerfiles to build
+        id: generate_dockerfile_list
+        run: |
+          # Get the JSON array of changed files from the previous step
+          changed_files_json="${STEPS_GET_CHANGED_FILES_OUTPUTS_CHANGED_FILES}"
+
+          # Convert JSON array to a bash array
+          mapfile -t changed_files_list < <(echo "$changed_files_json" | jq -r '.[]')
+
+          dockerfiles_to_build=()
+          for file in "${changed_files_list[@]}"; do
+            # Check if the changed file is a Dockerfile AND ensure it still exists
+            if [[ $file == *Dockerfile ]] && [[ -f "$file" ]]; then
+              dockerfiles_to_build+=("$file")
+            # Check if the directory of the changed file contains a Dockerfile
+            elif [[ -f $(dirname "$file")/Dockerfile ]]; then
+              dockerfiles_to_build+=("$(dirname "$file")/Dockerfile")
+            fi
+
+            # Check if the file is in managed-containers and add the top-level Dockerfile if it exists
+            if [[ $file == managed-containers/*/* ]]; then
+              # Extract the top-level directory (e.g., managed-containers/component)
+              top_level_dir=$(echo "$file" | cut -d'/' -f1-2)
+              if [[ -f "$top_level_dir/Dockerfile" ]]; then
+                dockerfiles_to_build+=("$top_level_dir/Dockerfile")
+              fi
+            fi
+          done
+
+          # Remove duplicate Dockerfiles from the list
+          mapfile -t unique_dockerfiles_to_build < <(printf "%s\n" "${dockerfiles_to_build[@]}" | sort -u)
+
+          # Exit if no Dockerfiles are found
+          if [ ${#unique_dockerfiles_to_build[@]} -eq 0 ]; then
+            echo "No Dockerfiles found to build. Exiting..."
+            exit 0
           fi
 
-          echo "Discovered $count managed containers"
-          jq . <<< "$matrix"
+          echo "Unique Dockerfiles to build: ${unique_dockerfiles_to_build[*]}"
 
-          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-          echo "count=$count" >> "$GITHUB_OUTPUT"
+          # Convert the list of unique Dockerfiles to a JSON array for output
+          unique_dockerfiles_to_build_json=$(printf '%s\n' "${unique_dockerfiles_to_build[@]}" | jq -R -s -c 'split("\n") | map(select(length > 0))')
 
-  scan:
-    name: Scan ${{ matrix.name }}
-    needs: prepare-matrix
-    if: ${{ fromJSON(needs.prepare-matrix.outputs.count) > 0 }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+          # Set the JSON string as an output for use in later steps
+          echo "dockerfiles_to_build=$unique_dockerfiles_to_build_json" >> "$GITHUB_OUTPUT"
+        env:
+          STEPS_GET_CHANGED_FILES_OUTPUTS_CHANGED_FILES: ${{ steps.get_changed_files.outputs.changed_files }}
 
-    permissions:
-      contents: read
-      packages: read
-      security-events: write
-      actions: read
+      - name: Set up Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        # Set up Trivy, a tool for scanning Docker images for vulnerabilities
 
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.prepare-matrix.outputs.matrix) }}
+      - name: Set up Docker Build Environment
+        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+        # Set up Docker Buildx, which allows building multi-platform Docker images
 
-    env:
-      PACKAGE_NAME: ${{ matrix.name }}
-      DOCKERFILE: ${{ matrix.dockerfile }}
-      BUILD_CONTEXT: ${{ matrix.context }}
-      IMAGE_NAME: ${{ matrix.image }}
-      EXPECTED_SOURCE: https://github.com/${{ github.repository }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - name: Setup JFrog CLI (OIDC)
+        id: setup-jfrog-cli
+        uses: jfrog/setup-jfrog-cli@1641575d87647fb969c0545f0b6a76873e328b7c # v5.0.0
+        env:
+          JF_URL: https://artifacts-artefacts.devops.cloud-nuage.canada.ca
         with:
-          persist-credentials: false
+          oidc-provider-name: github-oidc
 
-      - name: Login to GitHub Container Registry
+      - name: Secure GC Artifacts login
+        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
+        with:
+          registry: https://artifacts-artefacts.devops.cloud-nuage.canada.ca
+          username: ${{ steps.setup-jfrog-cli.outputs.oidc-user }}
+          password: ${{ steps.setup-jfrog-cli.outputs.oidc-token }}
+
+      - name: Log in to GitHub Container Registry
         uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Inspect Published Image
+      - name: Build and Scan Docker Images
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STEPS_GENERATE_DOCKERFILE_LIST_OUTPUTS_DOCKERFILES_TO_BUILD: ${{ steps.generate_dockerfile_list.outputs.dockerfiles_to_build }}
         run: |
-          set -euo pipefail
+          # Get the JSON array of Dockerfiles to build from the previous step
+          dockerfiles_json="${STEPS_GENERATE_DOCKERFILE_LIST_OUTPUTS_DOCKERFILES_TO_BUILD}"
+          # Convert JSON array to a bash array
+          mapfile -t dockerfiles_list < <(echo "$dockerfiles_json" | jq -r '.[]')
 
-          echo "Inspecting $IMAGE_NAME"
+          # Create directory to store Trivy scan results
+          mkdir -p trivy-results
 
-          manifest="$(
-            docker buildx imagetools inspect "$IMAGE_NAME" \
-              --format '{{json .Manifest}}'
-          )"
+          echo "Dockerfile files to process: ${dockerfiles_list[*]}"
 
-          # Resolve the linux/amd64 image digest.
-          digest="$(
-            jq -er '
-              if (.manifests | type) == "array" then
-                [
-                  .manifests[]
-                  | select(
-                      .platform.os == "linux"
-                      and .platform.architecture == "amd64"
-                    )
-                  | .digest
-                ]
-                | first
-              else
-                .digest
-              end
-              | select(test("^sha256:[a-f0-9]{64}$"))
-            ' <<< "$manifest"
-          )"
+          REVISION="${GITHUB_SHA}"
+          CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          REF_NAME="${GITHUB_REF_NAME}"
+          SOURCE_URL="https://github.com/${{ github.repository }}"
 
-          image_ref="${IMAGE_NAME%:latest}@${digest}"
+          # Iterate through each Dockerfile path
+          for dockerfile in "${dockerfiles_list[@]}"; do
+            # Extract the directory containing the Dockerfile
+            dockerfile_path="$(dirname "$dockerfile")"
 
-          # Read metadata from the immutable image reference.
-          metadata="$(
-            docker buildx imagetools inspect "$image_ref" \
-              --format '{{json .Image}}'
-          )"
+            # Get the base name of the directory
+            package_name="$(basename "$dockerfile_path")"
 
-          source="$(jq -r '
-            .config.Labels["org.opencontainers.image.source"] // empty
-          ' <<< "$metadata")"
+            # Convert the base name to lowercase to define the package name
+            package_name="$(echo "$package_name" | tr '[:upper:]' '[:lower:]')"
+            echo "Package name: $package_name"
 
-          revision="$(jq -r '
-            .config.Labels["org.opencontainers.image.revision"] // "unknown"
-          ' <<< "$metadata")"
+            # Define the image name with the :latest tag
+            image_name="$package_name:latest"
+            repo_path="ghcr.io/${{ github.repository_owner }}/$image_name"
 
-          created="$(jq -r '
-            .config.Labels["org.opencontainers.image.created"] // "unknown"
-          ' <<< "$metadata")"
+            echo "Building Docker image: $image_name from $dockerfile"
 
-          if [ "$source" != "$EXPECTED_SOURCE" ]; then
-            echo "::error::Unexpected or missing image source repository"
-            exit 1
-          fi
+            # Build the Docker image using Docker Buildx with --no-cache to ensure fresh layers
+            docker buildx build --load --no-cache \
+              --platform=linux/amd64 \
+              --label "org.opencontainers.image.revision=${REVISION}" \
+              --label "org.opencontainers.image.created=${CREATED}" \
+              --label "org.opencontainers.image.ref.name=${REF_NAME}" \
+              --label "org.opencontainers.image.source=${SOURCE_URL}" \
+              -t "$repo_path" \
+              -f "$dockerfile" "$dockerfile_path"
 
-          if [ ! -f "$DOCKERFILE" ]; then
-            echo "::error::Associated Dockerfile does not exist"
-            exit 1
-          fi
+            # Push the Docker image to the GitHub Container Registry
+            docker push "$repo_path"
 
-          echo "Image:      $IMAGE_NAME"
-          echo "Digest:     $digest"
-          echo "Reference:  $image_ref"
-          echo "Source:     $source"
-          echo "Revision:   $revision"
-          echo "Created:    $created"
-          echo "Dockerfile: $DOCKERFILE"
+            echo "Scanning $image_name..."
 
-          {
-            echo "IMAGE_DIGEST=$digest"
-            echo "IMAGE_REF=$image_ref"
-            echo "IMAGE_REVISION=$revision"
-            echo "IMAGE_CREATED=$created"
-          } >> "$GITHUB_ENV"
+            # Run Trivy scan on the built image and save results in SARIF format
+            trivy image --severity CRITICAL,HIGH --format sarif --output "trivy-results/${package_name}.sarif" "$repo_path"
 
-      - name: Setup Trivy
-        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+          done
 
-      - name: Scan Published Container
-        run: |
-          set -euo pipefail
-
-          trivy_args=(
-            image
-            --image-src remote
-            --platform linux/amd64
-            --scanners vuln
-            --severity "$TRIVY_SEVERITY"
-            --exit-code 0
-            --format sarif
-            --output trivy-original.sarif
-          )
-
-          ignore_file="${BUILD_CONTEXT}/.trivyignore"
-
-          if [ -f "$ignore_file" ]; then
-            echo "Using ignore file: $ignore_file"
-            trivy_args+=(--ignorefile "$ignore_file")
-          fi
-
-          trivy "${trivy_args[@]}" "$IMAGE_REF"
-
-      - name: Associate SARIF Findings with Dockerfile
-        run: |
-          set -euo pipefail
-
-          jq --arg dockerfile "$DOCKERFILE" '
-            .runs[].results[]?.locations = [
-              {
-                physicalLocation: {
-                  artifactLocation: {
-                    uri: $dockerfile
-                  },
-                  region: {
-                    startLine: 1
-                  }
-                }
-              }
-            ]
-          ' trivy-original.sarif > trivy-results.sarif
-
-      - name: Validate SARIF Report
-        run: |
-          set -euo pipefail
-
-          jq -e '
-            .version == "2.1.0"
-            and (.runs | type == "array")
-            and (.runs | length > 0)
-            and all(.runs[]; (.results | type) == "array")
-          ' trivy-results.sarif > /dev/null
-
-          echo "SARIF report passed validation"
-
-      - name: Upload SARIF to GitHub Code Security
-        uses: github/codeql-action/upload-sarif@cdf488f595d80d6e07e03d4674febd5ab45fa938 # v4.37.9
+      # Step 5: Upload SARIF file to GitHub Code Scanning
+      - name: Upload SARIF to GitHub Code Scanning
+        uses: github/codeql-action/upload-sarif@e46ed2cbd01164d986452f91f178727624ae40d7 # v4.35.3
         with:
-          sarif_file: trivy-results.sarif
-          category: published-trivy-${{ matrix.name }}
-
-      - name: Generate Scan Summary
-        run: |
-          set -euo pipefail
-
-          results="$(
-            jq '[.runs[].results[]?] | length' trivy-results.sarif
-          )"
-
-          {
-            echo "## Published Container Security Scan"
-            echo ""
-            echo "| Property | Value |"
-            echo "| --- | --- |"
-            echo "| Container | $PACKAGE_NAME |"
-            echo "| Image | $IMAGE_NAME |"
-            echo "| Digest | $IMAGE_DIGEST |"
-            echo "| Published | $IMAGE_CREATED |"
-            echo "| Source Revision | $IMAGE_REVISION |"
-            echo "| Dockerfile | $DOCKERFILE |"
-            echo "| Scanner | Trivy |"
-            echo "| Severity | $TRIVY_SEVERITY |"
-            echo "| Vulnerabilities | $results |"
-          } >> "$GITHUB_STEP_SUMMARY"
+          sarif_file: trivy-results/
