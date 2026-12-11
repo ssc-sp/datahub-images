@@ -1,0 +1,273 @@
+---
+name: Published Container Security Scan
+
+on:
+  schedule:
+    - cron: "17 10 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  TRIVY_SEVERITY: "UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL"
+
+concurrency:
+  group: published-container-security-scan-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare-matrix:
+    name: Discover Managed Containers
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    outputs:
+      matrix: ${{ steps.discover.outputs.matrix }}
+      count: ${{ steps.discover.outputs.count }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Discover Managed Containers
+        id: discover
+        run: |
+          set -euo pipefail
+
+          matrix="$(
+            git ls-files ':(glob)managed-containers/*/Dockerfile' |
+              jq -Rsc --arg owner "$GITHUB_REPOSITORY_OWNER" '
+                split("\n")
+                | map(select(length > 0))
+                | map({
+                    name: (split("/") | .[1] | ascii_downcase),
+                    dockerfile: .,
+                    context: (split("/") | .[:-1] | join("/")),
+                    image: (
+                      "ghcr.io/" + ($owner | ascii_downcase) + "/" +
+                      (split("/") | .[1] | ascii_downcase) +
+                      ":latest"
+                    )
+                  })
+                | {include: .}
+              '
+          )"
+
+          count="$(jq '.include | length' <<< "$matrix")"
+
+          if [ "$count" -eq 0 ]; then
+            echo "::error::No managed containers discovered"
+            exit 1
+          fi
+
+          echo "Discovered $count managed containers"
+          jq . <<< "$matrix"
+
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+
+  scan:
+    name: Scan ${{ matrix.name }}
+    needs: prepare-matrix
+    if: ${{ fromJSON(needs.prepare-matrix.outputs.count) > 0 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+      actions: read
+
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare-matrix.outputs.matrix) }}
+
+    env:
+      PACKAGE_NAME: ${{ matrix.name }}
+      DOCKERFILE: ${{ matrix.dockerfile }}
+      BUILD_CONTEXT: ${{ matrix.context }}
+      IMAGE_NAME: ${{ matrix.image }}
+      EXPECTED_SOURCE: https://github.com/${{ github.repository }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Inspect Published Image
+        run: |
+          set -euo pipefail
+
+          echo "Inspecting $IMAGE_NAME"
+
+          manifest="$(
+            docker buildx imagetools inspect "$IMAGE_NAME" \
+              --format '{{json .Manifest}}'
+          )"
+
+          # Resolve the linux/amd64 image digest.
+          digest="$(
+            jq -er '
+              if (.manifests | type) == "array" then
+                [
+                  .manifests[]
+                  | select(
+                      .platform.os == "linux"
+                      and .platform.architecture == "amd64"
+                    )
+                  | .digest
+                ]
+                | first
+              else
+                .digest
+              end
+              | select(test("^sha256:[a-f0-9]{64}$"))
+            ' <<< "$manifest"
+          )"
+
+          image_ref="${IMAGE_NAME%:latest}@${digest}"
+
+          # Read metadata from the immutable image reference.
+          metadata="$(
+            docker buildx imagetools inspect "$image_ref" \
+              --format '{{json .Image}}'
+          )"
+
+          source="$(jq -r '
+            .config.Labels["org.opencontainers.image.source"] // empty
+          ' <<< "$metadata")"
+
+          revision="$(jq -r '
+            .config.Labels["org.opencontainers.image.revision"] // "unknown"
+          ' <<< "$metadata")"
+
+          created="$(jq -r '
+            .config.Labels["org.opencontainers.image.created"] // "unknown"
+          ' <<< "$metadata")"
+
+          if [ "$source" != "$EXPECTED_SOURCE" ]; then
+            echo "::error::Unexpected or missing image source repository"
+            exit 1
+          fi
+
+          if [ ! -f "$DOCKERFILE" ]; then
+            echo "::error::Associated Dockerfile does not exist"
+            exit 1
+          fi
+
+          echo "Image:      $IMAGE_NAME"
+          echo "Digest:     $digest"
+          echo "Reference:  $image_ref"
+          echo "Source:     $source"
+          echo "Revision:   $revision"
+          echo "Created:    $created"
+          echo "Dockerfile: $DOCKERFILE"
+
+          {
+            echo "IMAGE_DIGEST=$digest"
+            echo "IMAGE_REF=$image_ref"
+            echo "IMAGE_REVISION=$revision"
+            echo "IMAGE_CREATED=$created"
+          } >> "$GITHUB_ENV"
+
+      - name: Setup Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+
+      - name: Scan Published Container
+        run: |
+          set -euo pipefail
+
+          trivy_args=(
+            image
+            --image-src remote
+            --platform linux/amd64
+            --scanners vuln
+            --severity "$TRIVY_SEVERITY"
+            --exit-code 0
+            --format sarif
+            --output trivy-original.sarif
+          )
+
+          ignore_file="${BUILD_CONTEXT}/.trivyignore"
+
+          if [ -f "$ignore_file" ]; then
+            echo "Using ignore file: $ignore_file"
+            trivy_args+=(--ignorefile "$ignore_file")
+          fi
+
+          trivy "${trivy_args[@]}" "$IMAGE_REF"
+
+      - name: Associate SARIF Findings with Dockerfile
+        run: |
+          set -euo pipefail
+
+          jq --arg dockerfile "$DOCKERFILE" '
+            .runs[].results[]?.locations = [
+              {
+                physicalLocation: {
+                  artifactLocation: {
+                    uri: $dockerfile
+                  },
+                  region: {
+                    startLine: 1
+                  }
+                }
+              }
+            ]
+          ' trivy-original.sarif > trivy-results.sarif
+
+      - name: Validate SARIF Report
+        run: |
+          set -euo pipefail
+
+          jq -e '
+            .version == "2.1.0"
+            and (.runs | type == "array")
+            and (.runs | length > 0)
+            and all(.runs[]; (.results | type) == "array")
+          ' trivy-results.sarif > /dev/null
+
+          echo "SARIF report passed validation"
+
+      - name: Upload SARIF to GitHub Code Security
+        uses: github/codeql-action/upload-sarif@cdf488f595d80d6e07e03d4674febd5ab45fa938 # v4.37.9
+        with:
+          sarif_file: trivy-results.sarif
+          category: published-trivy-${{ matrix.name }}
+
+      - name: Generate Scan Summary
+        run: |
+          set -euo pipefail
+
+          results="$(
+            jq '[.runs[].results[]?] | length' trivy-results.sarif
+          )"
+
+          {
+            echo "## Published Container Security Scan"
+            echo ""
+            echo "| Property | Value |"
+            echo "| --- | --- |"
+            echo "| Container | $PACKAGE_NAME |"
+            echo "| Image | $IMAGE_NAME |"
+            echo "| Digest | $IMAGE_DIGEST |"
+            echo "| Published | $IMAGE_CREATED |"
+            echo "| Source Revision | $IMAGE_REVISION |"
+            echo "| Dockerfile | $DOCKERFILE |"
+            echo "| Scanner | Trivy |"
+            echo "| Severity | $TRIVY_SEVERITY |"
+            echo "| Vulnerabilities | $results |"
+          } >> "$GITHUB_STEP_SUMMARY"
